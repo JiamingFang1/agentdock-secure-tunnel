@@ -883,9 +883,11 @@ function Get-WslEffectiveComposeFile([string]$Override) {
 function Invoke-Compose([string[]]$ComposeArgs) {
     $mode = Get-InstalledMode
     $override = Join-Path $Runtime 'compose.local.yaml'
+    $pin = Join-Path $Runtime 'agentdock-upgrade.override.json'
     if ($mode -eq 'docker-windows') {
         $files = @('-f', $Compose)
         if (Test-Path -LiteralPath $override -PathType Leaf) { $files += @('-f', $override) }
+        if (Test-Path -LiteralPath $pin -PathType Leaf) { $files += @('-f', $pin) }
         & docker compose @files @ComposeArgs
     } elseif ($mode -eq 'docker-wsl') {
         $files = @('-f', (Convert-ToWslPath $Compose))
@@ -893,6 +895,7 @@ function Invoke-Compose([string[]]$ComposeArgs) {
             $resolved = Get-WslEffectiveComposeFile $override
             $files = @('-f', $resolved)
         }
+        if (Test-Path -LiteralPath $pin -PathType Leaf) { $files += @('-f', (Convert-ToWslPath $pin)) }
         $wslArgs = @('-u','root','--exec','docker','compose') + $files + $ComposeArgs
         & wsl.exe @wslArgs
     } else {
@@ -1118,22 +1121,10 @@ function Apply-Command {
     }
 }
 
-function Update-Command {
-    $cfg = Read-Config
-    if (-not (Test-Path $ModePath)) { Fail 'Run install first.' }
-    $mode = Get-InstalledMode
-    Assert-ModeAvailable $mode
-    if ($mode -like 'docker-*') {
-        $token = Get-Token
-        Invoke-OptionalWslInitialization $mode
-        Write-Compose $cfg $mode $token
-        Invoke-Compose -ComposeArgs @('pull')
-    } else {
-        Install-NativeAgentDock -Force
-    }
-}
-
 $Command = if ($args.Count -gt 0) { [string]$args[0] } else { 'help' }
+if ((Test-Path (Join-Path $Runtime 'upgrade.lock')) -and $env:AGENTDOCK_UPGRADE_INTERNAL -ne '1' -and $Command -in @('install','start','stop','restart','apply','upgrade','update')) {
+    Fail 'Upgrade transaction in progress; use host console.'
+}
 switch ($Command) {
     'install' { Install-Command }
     'start' { Start-Command }
@@ -1142,6 +1133,13 @@ switch ($Command) {
     'apply' { Apply-Command }
     'status' { Status-Command }
     'logs' { Logs-Command }
-    'update' { Update-Command }
-    default { Write-Host 'Usage: .\agentdock.cmd {install|start|stop|restart|apply|status|logs|update}' }
+    'upgrade-native-start' {
+        if ($env:AGENTDOCK_UPGRADE_INTERNAL -ne '1' -or (Get-InstalledMode) -ne 'native') { Fail 'Internal native upgrade command.' }
+        $cfg = Read-Config
+        Start-Native $cfg (Get-Token)
+        Wait-AgentDock $cfg.Port
+    }
+    'update' { Fail 'Use agentdock.cmd upgrade VERSION from the host.' }
+    'upgrade' { Fail 'Use agentdock.cmd upgrade VERSION from the host.' }
+    default { Write-Host 'Usage: .\agentdock.cmd {install|start|stop|restart|apply|status|logs|upgrade VERSION}' }
 }

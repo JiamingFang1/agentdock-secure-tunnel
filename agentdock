@@ -3,6 +3,13 @@ set -Eeuo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 trap 'rc=$?; printf "ERROR: agentdock launcher stopped (exit %s). See the message above.\n" "$rc" >&2; exit "$rc"' ERR
 
+case "${1:-help}" in
+  upgrade|update)
+    shift
+    exec python3 "$ROOT_DIR/scripts/safe-upgrade.py" "$@"
+    ;;
+esac
+
 # Only commands that need a runtime may bootstrap it. Help/status/stop/logs
 # must remain usable without GitHub access, even on a fresh checkout.
 case "${1:-help}" in

@@ -391,9 +391,18 @@ macOS / Linux 下载器会校验 SHA-256，并在校验及 `--version` 检查成
 | 日志 | `.\agentdock.cmd logs` | `./agentdock logs` |
 | 重启 | `.\agentdock.cmd restart` | `./agentdock restart` |
 | 停止 | `.\agentdock.cmd stop` | `./agentdock stop` |
-| 更新组件 | `.\agentdock.cmd update` | `./agentdock update` |
+| 安全升级 AgentDock | `.\agentdock.cmd upgrade v1.2.0` | `./agentdock upgrade v1.2.0` |
 
 `start` / `apply` 使用 Docker 后台模式启动，正常完成后会直接返回终端，不需要手工选择 `d Detach`。
+
+## 安全升级与自动回滚
+
+已安装节点使用显式版本的升级命令，而不是直接覆盖二进制或拉取 latest。
+升级器在宿主机运行，保持原 tunnel-client、连接身份、认证及工作区配置。
+预下载并隔离启动验证，切换失败时自动恢复旧版本与状态，并检查认证 MCP 和隧道轮询。
+Windows 宿主机需要 Python 3.8+；Linux/macOS 需要 Python 3.8+ 和 lsof。
+升级期间仍可能短暂断连，务必从宿主机独立终端执行，不要从被升级的 AgentDock 会话直接运行。
+详细支持矩阵、命令及恢复手册见 [安全升级指南](docs/safe-upgrade.md)。
 
 ## 项目结构
 
@@ -407,6 +416,7 @@ macOS / Linux 下载器会校验 SHA-256，并在校验及 `--version` 检查成
 │   ├── bootstrap-tunnel.ps1
 │   ├── bootstrap-tunnel.sh
 │   ├── download-release.py
+│   ├── safe-upgrade.py
 │   ├── windows.ps1
 │   └── agentdock.sh
 ├── docs/

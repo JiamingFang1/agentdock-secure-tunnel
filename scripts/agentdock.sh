@@ -178,6 +178,12 @@ admin_ui:
 EOF
 }
 
+compose_cmd() {
+  local files=(-f "$COMPOSE")
+  [ ! -f "$RUNTIME/agentdock-upgrade.override.json" ] || files+=(-f "$RUNTIME/agentdock-upgrade.override.json")
+  docker compose "${files[@]}" "$@"
+}
+
 write_compose() {
   local token="$1" identity uid gid safe_root default_mode default_dir name path mode escaped
   identity="$(runtime_uid_gid)"; uid="${identity%%:*}"; gid="${identity##*:}"
@@ -276,7 +282,7 @@ install_cmd() {
   mode="$(select_mode)"; token="$(get_token)"; write_profile
   if [ "$mode" = docker ]; then
     echo "==> Pulling AgentDock Docker image" >&2
-    write_compose "$token"; docker compose -f "$COMPOSE" pull
+    write_compose "$token"; compose_cmd pull
   else
     echo "==> Installing native AgentDock (no container directory isolation)" >&2
     install_native_agentdock
@@ -289,7 +295,7 @@ start_cmd() {
   load_config; install_tunnel_client; [ -f "$MODE_FILE" ] || fail "Run install first"
   local mode token
   mode="$(cat "$MODE_FILE")"; token="$(get_token)"; write_profile
-  if [ "$mode" = docker ]; then write_compose "$token"; docker compose -f "$COMPOSE" up -d --force-recreate; else start_native "$token"; fi
+  if [ "$mode" = docker ]; then write_compose "$token"; compose_cmd up -d --force-recreate; else start_native "$token"; fi
   wait_agentdock; start_tunnel "$token"
   status_cmd
   if ! python3 "$ROOT_DIR/scripts/manage.py" --ensure-running; then
@@ -303,7 +309,7 @@ stop_cmd() {
   if [ -f "$MODE_FILE" ]; then
     local mode
     mode="$(cat "$MODE_FILE")"
-    if [ "$mode" = docker ] && [ -f "$COMPOSE" ] && command -v docker >/dev/null 2>&1; then docker compose -f "$COMPOSE" down; fi
+    if [ "$mode" = docker ] && [ -f "$COMPOSE" ] && command -v docker >/dev/null 2>&1; then compose_cmd down; fi
     if [ "$mode" = native ] && pid_alive "$NATIVE_PID"; then kill "$(cat "$NATIVE_PID")" 2>/dev/null || true; fi
   fi
   rm -f "$NATIVE_PID" "$NATIVE_STATE"; echo "Stopped."
@@ -344,7 +350,7 @@ status_cmd() {
 }
 
 logs_cmd() {
-  [ -f "$MODE_FILE" ] && [ "$(cat "$MODE_FILE")" = docker ] && [ -f "$COMPOSE" ] && docker compose -f "$COMPOSE" logs --tail 100 agentdock || true
+  [ -f "$MODE_FILE" ] && [ "$(cat "$MODE_FILE")" = docker ] && [ -f "$COMPOSE" ] && compose_cmd logs --tail 100 agentdock || true
   [ -f "$NATIVE_LOG" ] && tail -n 100 "$NATIVE_LOG"
   [ -f "$TUNNEL_LOG" ] && tail -n 100 "$TUNNEL_LOG"
   return 0
@@ -352,15 +358,12 @@ logs_cmd() {
 
 apply_cmd() { stop_cmd; start_cmd; }
 
-update_cmd() {
-  load_config; install_tunnel_client; [ -f "$MODE_FILE" ] || fail "Run install first"
-  if [ "$(cat "$MODE_FILE")" = docker ]; then
-    local token
-    token="$(get_token)"; write_compose "$token"; docker compose -f "$COMPOSE" pull
-  else
-    install_native_agentdock --force
-  fi
-}
+# Prevent lifecycle operations from racing the host transaction.
+if [ -d "$RUNTIME/upgrade.lock" ] && [ "${AGENTDOCK_UPGRADE_INTERNAL:-}" != 1 ]; then
+  case "${1:-help}" in
+    install|start|stop|restart|apply|update|upgrade) fail "Upgrade transaction in progress; use host console." ;;
+  esac
+fi
 
 case "${1:-help}" in
   install) install_cmd ;;
@@ -369,6 +372,10 @@ case "${1:-help}" in
   restart|apply) apply_cmd ;;
   status) status_cmd ;;
   logs) logs_cmd ;;
-  update) update_cmd ;;
-  *) echo "Usage: ./agentdock {install|start|stop|restart|apply|status|logs|update}" ;;
+  upgrade-native-start)
+    [ "${AGENTDOCK_UPGRADE_INTERNAL:-}" = 1 ] || fail "Internal upgrade command"
+    load_config; [ "$(cat "$MODE_FILE")" = native ] || fail "Native mode required"
+    start_native "$(get_token)"; wait_agentdock ;;
+  update|upgrade) shift; exec python3 "$ROOT_DIR/scripts/safe-upgrade.py" "$@" ;;
+  *) echo "Usage: ./agentdock {install|start|stop|restart|apply|status|logs|upgrade VERSION [--binary PATH --sha256 HASH]}" ;;
 esac

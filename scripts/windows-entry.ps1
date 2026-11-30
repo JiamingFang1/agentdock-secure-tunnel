@@ -27,8 +27,17 @@ function Invoke-ScriptStep([string]$Path, [string[]]$Arguments) {
 }
 
 try {
+    if ($command -in @('upgrade','update')) {
+        $upgradeArgs = @($args | Select-Object -Skip 1)
+        if (Get-Command py.exe -ErrorAction SilentlyContinue) {
+            & py.exe -3 (Join-Path $PSScriptRoot 'safe-upgrade.py') @upgradeArgs
+        } elseif (Get-Command python.exe -ErrorAction SilentlyContinue) {
+            & python.exe (Join-Path $PSScriptRoot 'safe-upgrade.py') @upgradeArgs
+        } else { throw 'Python 3.8+ is required on the Windows host for safe upgrade.' }
+        exit $LASTEXITCODE
+    }
     if ($args.Count -gt 1 -or $command -notin $known) {
-        [Console]::Error.WriteLine('Usage: .\agentdock.cmd {install|start|stop|restart|apply|status|logs|update|help}')
+        [Console]::Error.WriteLine('Usage: .\agentdock.cmd {install|start|stop|restart|apply|status|logs|upgrade VERSION|help}')
         exit 2
     }
     . (Join-Path $PSScriptRoot 'windows-runtime-checks.ps1')
