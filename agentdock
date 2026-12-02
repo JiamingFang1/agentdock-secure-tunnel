@@ -10,6 +10,14 @@ case "${1:-help}" in
     ;;
 esac
 
+# Real Linux hosts can use systemd; macOS and legacy script-only checkouts are unchanged.
+if [ "$(uname -s)" = Linux ] && [ -f "$ROOT_DIR/scripts/linux-service.py" ]; then
+  case "${1:-help}" in
+    watch|shutdown|service-*) printf 'ERROR: Internal service command\n' >&2; exit 1 ;;
+  esac
+  exec python3 "$ROOT_DIR/scripts/linux-service.py" "$@"
+fi
+
 # Only commands that need a runtime may bootstrap it. Help/status/stop/logs
 # must remain usable without GitHub access, even on a fresh checkout.
 case "${1:-help}" in

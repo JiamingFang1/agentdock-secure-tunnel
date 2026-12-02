@@ -242,16 +242,54 @@ volumes:
 EOF
 }
 
-pid_alive() { [ -f "$1" ] && kill -0 "$(cat "$1" 2>/dev/null)" 2>/dev/null; }
+pid_alive() {
+  local pid exe expected
+  [ -f "$1" ] || return 1
+  pid="$(cat "$1" 2>/dev/null)" || return 1
+  [[ "$pid" =~ ^[0-9]+$ ]] && [ "$pid" -gt 1 ] || return 1
+  if [ "$(uname -s)" = Linux ]; then
+    case "$1" in
+      "$TUNNEL_PID") expected="$BIN_DIR/tunnel-client" ;;
+      "$NATIVE_PID") expected="$BIN_DIR/agentdock" ;;
+      *) return 1 ;;
+    esac
+    exe="$(readlink "/proc/$pid/exe" 2>/dev/null)" || return 1
+    [ "$exe" = "$(readlink -f "$expected")" ] || return 1
+  fi
+  kill -0 "$pid" 2>/dev/null
+}
+
+terminate_pid() {
+  local file="$1" pid
+  if pid_alive "$file"; then
+    pid="$(cat "$file")"
+    kill "$pid" 2>/dev/null || true
+    for _ in $(seq 1 40); do
+      pid_alive "$file" || break
+      sleep .25
+    done
+    pid_alive "$file" && fail "Process did not stop; inspect host before restarting"
+  fi
+  rm -f "$file"
+}
 
 start_native() {
   local token="$1" default_path
-  install_native_agentdock; default_path="$(workspace_path_by_name "$DEFAULT_WORKSPACE")"
+  if [ "${AGENTDOCK_SERVICE_INTERNAL:-}" = 1 ]; then
+    [ -x "$BIN_DIR/agentdock" ] || fail "Installed AgentDock executable missing"
+  else
+    install_native_agentdock
+  fi
+  default_path="$(workspace_path_by_name "$DEFAULT_WORKSPACE")"
   echo "WARNING: native mode cannot enforce workspace mounts or ro/rw isolation; all entries are informational." >&2
   if ! pid_alive "$NATIVE_PID"; then
     AGENTDOCK_HOST=127.0.0.1 AGENTDOCK_PORT="$PORT" AGENTDOCK_HOME="$NATIVE_HOME" AGENTDOCK_DEFAULT_DIR="$default_path" AGENTDOCK_AUTH_TOKEN="$token" AGENTDOCK_OAUTH_ENABLED=false \
       nohup "$BIN_DIR/agentdock" >> "$NATIVE_LOG" 2>&1 </dev/null & echo $! > "$NATIVE_PID"
-    wait_agentdock
+    if [ "${AGENTDOCK_SERVICE_INTERNAL:-}" = 1 ]; then
+      sleep 1; pid_alive "$NATIVE_PID" || fail "AgentDock failed to start"
+    else
+      wait_agentdock
+    fi
     # Write only for a newly launched process; start must not relabel an old one.
     if ! python3 "$ROOT_DIR/scripts/native-state.py" record "$NATIVE_STATE" "$(cat "$NATIVE_PID")" "$DEFAULT_WORKSPACE" "$default_path"; then
       rm -f "$NATIVE_STATE"
@@ -263,7 +301,7 @@ start_native() {
 start_tunnel() {
   local token="$1"
   if ! pid_alive "$TUNNEL_PID"; then
-    : > "$TUNNEL_LOG"
+    if [ "$(uname -s)" = Linux ]; then touch "$TUNNEL_LOG"; else : > "$TUNNEL_LOG"; fi
     CONTROL_PLANE_API_KEY="$RUNTIME_API_KEY" AGENTDOCK_BEARER_HEADER="Bearer $token" nohup "$BIN_DIR/tunnel-client" run --profile-file "$PROFILE" >> "$TUNNEL_LOG" 2>&1 </dev/null & echo $! > "$TUNNEL_PID"
     sleep 2; pid_alive "$TUNNEL_PID" || fail "tunnel-client failed; run logs"
   fi
@@ -304,13 +342,20 @@ start_cmd() {
 }
 
 stop_cmd() {
-  pid_alive "$TUNNEL_PID" && kill "$(cat "$TUNNEL_PID")" 2>/dev/null || true
-  rm -f "$TUNNEL_PID"
+  if [ "$(uname -s)" = Linux ]; then
+    terminate_pid "$TUNNEL_PID"
+  else
+    pid_alive "$TUNNEL_PID" && kill "$(cat "$TUNNEL_PID")" 2>/dev/null || true
+    rm -f "$TUNNEL_PID"
+  fi
   if [ -f "$MODE_FILE" ]; then
     local mode
     mode="$(cat "$MODE_FILE")"
     if [ "$mode" = docker ] && [ -f "$COMPOSE" ] && command -v docker >/dev/null 2>&1; then compose_cmd down; fi
-    if [ "$mode" = native ] && pid_alive "$NATIVE_PID"; then kill "$(cat "$NATIVE_PID")" 2>/dev/null || true; fi
+    if [ "$mode" = native ]; then
+      if [ "$(uname -s)" = Linux ]; then terminate_pid "$NATIVE_PID"
+      elif pid_alive "$NATIVE_PID"; then kill "$(cat "$NATIVE_PID")" 2>/dev/null || true; fi
+    fi
   fi
   rm -f "$NATIVE_PID" "$NATIVE_STATE"; echo "Stopped."
 }
@@ -358,10 +403,74 @@ logs_cmd() {
 
 apply_cmd() { stop_cmd; start_cmd; }
 
+# Supervisor-only recovery: configuration is snapshotted at service start.
+service_prepare() {
+  load_config; install_tunnel_client
+  [ -f "$MODE_FILE" ] || fail "Run install first"
+  local mode token
+  mode="$(cat "$MODE_FILE")"; token="$(get_token)"
+  case "$mode" in
+    docker)
+      docker_ready || fail "Docker is not ready"
+      write_compose "$token"
+      compose_cmd up -d --pull never ;;
+    native) [ -x "$BIN_DIR/agentdock" ] || fail "Installed AgentDock executable missing" ;;
+    *) fail "Unsupported deployment mode" ;;
+  esac
+  write_profile
+  (umask 077; cp "$CONFIG" "$RUNTIME/service-config.tmp"; chmod 600 "$RUNTIME/service-config.tmp"; mv "$RUNTIME/service-config.tmp" "$RUNTIME/service-config.yaml")
+}
+
+service_tick() {
+  CONFIG="$RUNTIME/service-config.yaml"
+  load_config; install_tunnel_client
+  local mode token
+  mode="$(cat "$MODE_FILE")"; token="$(get_token)"
+  case "$mode" in
+    docker)
+      docker_ready || fail "Docker is not ready"
+      if [ "$(docker inspect agentdock-secure-tunnel --format '{{.State.Running}}' 2>/dev/null || true)" != true ]; then
+        compose_cmd up -d --pull never
+      fi ;;
+    native) if ! pid_alive "$NATIVE_PID"; then AGENTDOCK_SERVICE_INTERNAL=1 start_native "$token"; fi ;;
+    *) fail "Unsupported deployment mode" ;;
+  esac
+  # Recover a lost Tunnel without recreating a healthy Core.
+  if ! pid_alive "$TUNNEL_PID"; then
+    if curl --noproxy '*' -fsS --connect-timeout 2 --max-time 3 "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1; then
+      start_tunnel "$token"
+    fi
+  fi
+}
+
+service_running() {
+  if pid_alive "$TUNNEL_PID" || pid_alive "$NATIVE_PID"; then return 0; fi
+  [ -f "$MODE_FILE" ] && [ "$(cat "$MODE_FILE")" = docker ] || return 1
+  [ "$(docker inspect agentdock-secure-tunnel --format '{{.State.Running}}' 2>/dev/null || true)" = true ]
+}
+
+service_tunnel_recover() {
+  CONFIG="$RUNTIME/service-config.yaml"
+  load_config; install_tunnel_client
+  curl --noproxy '*' -fsS --connect-timeout 2 --max-time 3 "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1 || return 1
+  terminate_pid "$TUNNEL_PID"
+  start_tunnel "$(get_token)"
+}
+
+service_ready() {
+  CONFIG="$RUNTIME/service-config.yaml"
+  [ -f "$CONFIG" ] || return 1
+  load_config
+  local mode
+  mode="$(cat "$MODE_FILE")"
+  curl --noproxy '*' -fsS --connect-timeout 2 --max-time 3 "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1 &&
+    pid_alive "$TUNNEL_PID" && [ "$(running_workspace "$mode")" = "$DEFAULT_WORKSPACE" ]
+}
+
 # Prevent lifecycle operations from racing the host transaction.
 if [ -d "$RUNTIME/upgrade.lock" ] && [ "${AGENTDOCK_UPGRADE_INTERNAL:-}" != 1 ]; then
   case "${1:-help}" in
-    install|start|stop|restart|apply|update|upgrade) fail "Upgrade transaction in progress; use host console." ;;
+    install|start|stop|restart|apply|update|upgrade|service-prepare|service-tick|service-stop|service-tunnel-recover) fail "Upgrade transaction in progress; use host console." ;;
   esac
 fi
 
@@ -372,10 +481,16 @@ case "${1:-help}" in
   restart|apply) apply_cmd ;;
   status) status_cmd ;;
   logs) logs_cmd ;;
+  service-prepare) service_prepare ;;
+  service-tick) service_tick ;;
+  service-ready) service_ready ;;
+  service-running) service_running ;;
+  service-tunnel-recover) service_tunnel_recover ;;
+  service-stop) stop_cmd ;;
   upgrade-native-start)
     [ "${AGENTDOCK_UPGRADE_INTERNAL:-}" = 1 ] || fail "Internal upgrade command"
     load_config; [ "$(cat "$MODE_FILE")" = native ] || fail "Native mode required"
     start_native "$(get_token)"; wait_agentdock ;;
   update|upgrade) shift; exec python3 "$ROOT_DIR/scripts/safe-upgrade.py" "$@" ;;
-  *) echo "Usage: ./agentdock {install|start|stop|restart|apply|status|logs|upgrade VERSION [--binary PATH --sha256 HASH]}" ;;
+  *) echo "Usage: ./agentdock {install|start|stop|restart|apply|status|logs|enable|disable|upgrade VERSION [--binary PATH --sha256 HASH]}" ;;
 esac
