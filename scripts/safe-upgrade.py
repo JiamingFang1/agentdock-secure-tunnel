@@ -65,6 +65,61 @@ def version_matches(text, version):
     return re.search(r"(?<![0-9.])v?" + re.escape(version.lstrip("v")) + r"(?![0-9.\w-])", text) is not None
 
 
+def windows_docker_source_key(source):
+    """Canonical identity for a Windows bind source reported by Compose or Docker Desktop.
+
+    Accepted forms are an absolute drive path (D:/project or D:\\project) and
+    Docker Desktop's exact /run/desktop/mnt/host/<drive>/... translation.
+    UNC, traversal, ambiguous POSIX paths and malformed paths fail closed.
+    """
+    if not isinstance(source, str) or not source or any(ord(c) < 32 for c in source):
+        raise UpgradeError("Invalid Windows bind source.")
+    value = source.replace("\\", "/")
+    if value.startswith("//"):
+        raise UpgradeError("UNC bind sources are not supported for Docker Desktop normalization.")
+
+    desktop = re.fullmatch(r"/run/desktop/mnt/host/([A-Za-z])(?:/(.*))?", value)
+    if desktop:
+        drive, tail = desktop.group(1), desktop.group(2) or ""
+    else:
+        native = re.fullmatch(r"([A-Za-z]):/(.*)", value)
+        if not native:
+            raise UpgradeError("Unsupported Windows bind source format.")
+        drive, tail = native.group(1), native.group(2)
+
+    # A trailing separator is insignificant on Windows; interior empty, dot,
+    # parent, alternate-stream and wildcard components are not accepted.
+    tail = tail.rstrip("/")
+    parts = tail.split("/") if tail else []
+    if any(part in ("", ".", "..") for part in parts):
+        raise UpgradeError("Unsafe Windows bind source path component.")
+    if any(any(ch in part for ch in ':*?<>|"') for part in parts):
+        raise UpgradeError("Unsupported character in Windows bind source.")
+    return drive.lower() + ":/" + "/".join(part.casefold() for part in parts)
+
+
+def mounts_match(expected, actual, mode):
+    """Compare complete mount maps; normalize bind sources only for Windows Docker Desktop."""
+    if set(expected) != set(actual):
+        return False
+    for target, (expected_type, expected_source, expected_rw) in expected.items():
+        actual_type, actual_source, actual_rw = actual[target]
+        if expected_type != actual_type or expected_rw != actual_rw:
+            return False
+        if expected_type == "volume":
+            if expected_source != actual_source:
+                return False
+        elif expected_type == "bind":
+            if mode == "docker-windows":
+                if windows_docker_source_key(expected_source) != windows_docker_source_key(actual_source):
+                    return False
+            elif expected_source != actual_source:
+                return False
+        else:
+            return False
+    return True
+
+
 def port_from_profile():
     profile = (RUNTIME / "tunnel-profile.yaml").read_text(encoding="utf-8")
     matches = re.findall(r"url:\s*http://127\.0\.0\.1:(\d+)/mcp\b", profile)
@@ -283,7 +338,12 @@ class Docker:
         self.base = json.loads(self.compose(files, "config", "--format", "json"))
         if self.base["services"]["agentdock"].get("container_name") != CONTAINER:
             raise UpgradeError("Resolved Compose service does not match running container.")
-        mounts = {m["Destination"]: m for m in info["Mounts"]}
+        mounts = {}
+        for mount in info["Mounts"]:
+            target = mount["Destination"]
+            if target in mounts:
+                raise UpgradeError("Duplicate running mount target; refusing unsafe migration.")
+            mounts[target] = mount
         self.volumes = []
         for target in sorted(VOL_TARGETS):
             m = mounts.get(target, {})
@@ -301,11 +361,15 @@ class Docker:
             src = m["source"]
             if m["type"] == "volume":
                 src = self.base["volumes"][src].get("name", self.project + "_" + src)
-            expected[m["target"]] = (m["type"], src, not m.get("read_only", False))
+            target = m["target"]
+            if target in expected:
+                raise UpgradeError("Duplicate resolved Compose mount target.")
+            expected[target] = (m["type"], src, not m.get("read_only", False))
         actual = {k: (m["Type"], m.get("Name") if m["Type"] == "volume" else m["Source"], m["RW"])
                   for k, m in mounts.items()}
-        # Docker Desktop may translate bind paths; fail closed instead of guessing.
-        if expected != actual:
+        # Docker Desktop translates Windows drive paths into /run/desktop/mnt/host/<drive>.
+        # Normalize only that exact pair of representations and retain all other checks.
+        if not mounts_match(expected, actual, self.mode):
             raise UpgradeError("Running mounts differ from resolved Compose; apply/verify configuration first.")
         svc = self.base["services"]["agentdock"]
         running_env = dict(v.split("=", 1) for v in info["Config"]["Env"] if "=" in v)

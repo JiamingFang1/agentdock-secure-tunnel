@@ -192,6 +192,96 @@ class NativeRollback(unittest.TestCase):
             self.assertEqual(b.exe.read_text(), "old")
 
 
+class WindowsDockerMountTests(unittest.TestCase):
+    def test_docker_desktop_bind_paths_match_compose_drive_paths(self):
+        self.assertEqual(
+            m.windows_docker_source_key("D:/work/chatgpt-workspace"),
+            m.windows_docker_source_key("/run/desktop/mnt/host/d/work/chatgpt-workspace"),
+        )
+        self.assertEqual(
+            m.windows_docker_source_key(r"D:\Project\AgentDock"),
+            m.windows_docker_source_key("/run/desktop/mnt/host/D/project/agentdock"),
+        )
+
+    def test_trailing_separator_and_windows_case_are_equivalent(self):
+        self.assertEqual(m.windows_docker_source_key("D:/Project/"),
+                         m.windows_docker_source_key("d:\\project"))
+
+    def test_different_drive_or_path_does_not_match(self):
+        expected = m.windows_docker_source_key("D:/project")
+        self.assertNotEqual(expected, m.windows_docker_source_key("C:/project"))
+        self.assertNotEqual(expected, m.windows_docker_source_key("D:/projects"))
+        self.assertNotEqual(expected, m.windows_docker_source_key("D:/project-other"))
+
+    def test_rejects_traversal_and_dot_components(self):
+        for source in ("D:/project/../secrets", "D:/./project",
+                       "/run/desktop/mnt/host/d/project/../secrets",
+                       "/run/desktop/mnt/host/d/./project"):
+            with self.subTest(source=source), self.assertRaises(m.UpgradeError):
+                m.windows_docker_source_key(source)
+
+    def test_rejects_unc_and_unsupported_paths(self):
+        for source in (r"\\server\share\project", "//server/share/project",
+                       "/mnt/d/project", "/run/desktop/mnt/host/d/projectX/../project",
+                       "D:project", "relative/project", "\\?\D:\\project"):
+            with self.subTest(source=source), self.assertRaises(m.UpgradeError):
+                m.windows_docker_source_key(source)
+
+    def test_docker_desktop_prefix_is_exact_not_prefix_matched(self):
+        self.assertNotEqual(
+            m.windows_docker_source_key("D:/project"),
+            m.windows_docker_source_key("/run/desktop/mnt/host/d/project-extra"),
+        )
+
+    def test_matches_home_win_reported_four_mount_configuration(self):
+        expected = {
+            "/home/agentdock/.agentdock": ("volume", "runtime_agentdock_home", True),
+            "/home/agentdock/AgentDock": ("volume", "runtime_agentdock_root", True),
+            "/home/agentdock/AgentDock/workspaces/chatgpt-workspace":
+                ("bind", "D:/work/chatgpt-workspace", True),
+            "/home/agentdock/AgentDock/workspaces/project": ("bind", "D:/project", True),
+        }
+        actual = {
+            "/home/agentdock/.agentdock": ("volume", "runtime_agentdock_home", True),
+            "/home/agentdock/AgentDock": ("volume", "runtime_agentdock_root", True),
+            "/home/agentdock/AgentDock/workspaces/chatgpt-workspace":
+                ("bind", "/run/desktop/mnt/host/d/work/chatgpt-workspace", True),
+            "/home/agentdock/AgentDock/workspaces/project":
+                ("bind", "/run/desktop/mnt/host/d/project", True),
+        }
+        self.assertTrue(m.mounts_match(expected, actual, "docker-windows"))
+
+    def test_only_docker_windows_mode_normalizes_bind_sources(self):
+        expected = {"/workspace": ("bind", "D:/project", True)}
+        actual = {"/workspace": ("bind", "/run/desktop/mnt/host/d/project", True)}
+        self.assertTrue(m.mounts_match(expected, actual, "docker-windows"))
+        self.assertFalse(m.mounts_match(expected, actual, "docker"))
+        self.assertFalse(m.mounts_match(expected, actual, "docker-wsl"))
+
+    def test_mount_target_type_readonly_and_volume_identity_remain_strict(self):
+        expected = {
+            "/state": ("volume", "runtime_agentdock_home", True),
+            "/workspace": ("bind", "D:/project", True),
+        }
+        actual = {
+            "/state": ("volume", "runtime_agentdock_home", True),
+            "/workspace": ("bind", "/run/desktop/mnt/host/d/project", True),
+        }
+        self.assertTrue(m.mounts_match(expected, actual, "docker-windows"))
+        for key, changed in (
+            ("volume-name", {"/state": ("volume", "other_volume", True),
+                              "/workspace": actual["/workspace"]}),
+            ("readonly", {"/state": actual["/state"],
+                           "/workspace": ("bind", actual["/workspace"][1], False)}),
+            ("target", {"/state": actual["/state"],
+                         "/different": actual["/workspace"]}),
+            ("type", {"/state": actual["/state"],
+                      "/workspace": ("volume", "runtime_project", True)}),
+        ):
+            with self.subTest(change=key):
+                self.assertFalse(m.mounts_match(expected, changed, "docker-windows"))
+
+
 class GuardTests(unittest.TestCase):
     def test_version_exact(self):
         self.assertTrue(m.version_matches("agentdock v1.2.0", "v1.2.0"))
