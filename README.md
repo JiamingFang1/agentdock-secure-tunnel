@@ -129,7 +129,19 @@ WSL 没有可用发行版        → 可安装 WSL + Ubuntu
 
 先准备 **Python 3.8+、curl**；使用 Docker 隔离时，还需先安装并启动 Docker Engine，确保 `docker compose` 可用。macOS / Linux 安装器不会自动安装 Docker。下载器只使用 Python 标准库，无需额外 Python 包。
 
-在仓库目录安装、启动：
+在 Ubuntu / Debian 等使用 systemd 的实体 Linux 主机上（非 root 用户、非 WSL / 容器），安装默认注册并启动 systemd 用户服务，开启无需登录的开机自启。先确保 Docker 已开机自启、当前用户有 Docker 权限，并启用 linger：
+
+```bash
+sudo systemctl enable --now docker  # Docker 模式
+sudo loginctl enable-linger "$USER"
+./agentdock install
+./agentdock status
+```
+
+不需要把 AgentDock 作为 root 启动。若不希望自动注册，可首次运行 `./agentdock install --no-autostart`。
+已安装的旧 Linux 实例迁移、停用自启、重启及验收见 [Linux 开机自启与守护](docs/linux-autostart.md)。
+
+macOS、WSL、非 systemd Linux 或选择手动模式时，在仓库目录安装、启动：
 
 ```bash
 ./agentdock install
@@ -144,7 +156,7 @@ bash ./agentdock install
 bash ./agentdock start
 ```
 
-**旧版本更新后重新安装**（保留已有配置和运行数据）：
+**旧版本更新后重新安装**（保留已有配置和运行数据）：Linux 托管模式请先参阅 [迁移说明](docs/linux-autostart.md)，不要在运行中的远程 Core 内执行 stop。手动模式可执行：
 
 ```bash
 git -c core.fileMode=false pull --ff-only origin main &&
@@ -154,7 +166,7 @@ git -c core.fileMode=false pull --ff-only origin main &&
 
 `core.fileMode=false` 仅对这次 pull 生效，用于忽略之前手动 `chmod` 造成的纯权限变化；不会强制覆盖本地内容修改。若 Git 提示冲突，先处理冲突，不要用 `reset --hard`。**不需要删除 `.runtime/`，也不需要重填 `config.yaml`。**
 
-下载过程会显示查询、下载、SHA-256 校验等阶段；网络请求有超时和错误提示。已有可运行的 tunnel-client 会复用。看到 `Installed in ... mode` 才表示安装流程完成，安装不会代替 `start`。
+下载过程会显示查询、下载、SHA-256 校验等阶段；网络请求有超时和错误提示。已有可运行的 tunnel-client 会复用。看到 `Installed in ... mode` 表示运行时安装完成。Linux systemd 默认安装还会注册服务并等待本地就绪；手动模式仍需 `start`。
 
 权限、Python 依赖、网络代理或下载失败的详细处理见：[macOS / Linux 安装排障](docs/macos-install.md)。
 

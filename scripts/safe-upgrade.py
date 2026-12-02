@@ -739,6 +739,15 @@ def main():
         parser.error("Run on the host, not from inside the AgentDock container.")
     if os.name != "nt":
         os.umask(0o077)
+    # Linux supervisor and upgrade share a non-inherited advisory file lock.
+    lifecycle = None
+    if platform.system() == "Linux":
+        import fcntl
+        try:
+            lifecycle = (RUNTIME / "lifecycle.lock").open("a")
+            fcntl.flock(lifecycle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            parser.error("Lifecycle operation in progress or runtime unavailable; retry from host.")
     lock = RUNTIME / "upgrade.lock"
     try:
         lock.mkdir()
@@ -798,6 +807,8 @@ def main():
     finally:
         if not keep_lock:
             lock.rmdir()
+        if lifecycle is not None:
+            lifecycle.close()
 
 
 if __name__ == "__main__":
